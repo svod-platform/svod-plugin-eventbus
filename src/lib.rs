@@ -43,6 +43,7 @@ impl Plugin for EventBusPlugin {
             default_enabled: true,
             requires: &[],
             provides: &[<dyn EventBus as airegistry_kernel::platform::Port>::NAME],
+            features: &[],
         }
     }
 

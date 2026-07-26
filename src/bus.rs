@@ -124,3 +124,55 @@ async fn bridge(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(code: &str) -> Event {
+        Event::admin("test", code.into(), "actor".into(), "2026-07-26".into())
+    }
+
+    /// Без Redis шина работает в процессе: это режим одного пода, и он основной
+    /// для установок вроде Репозитория (Docker Compose на одной машине).
+    #[tokio::test]
+    async fn published_event_reaches_subscriber_in_process() {
+        let bus = RedisEventBus::new(None).await;
+        let mut rx = bus.subscribe();
+        bus.publish(event("object.changed"));
+        let got = rx.recv().await.expect("подписчик получил событие");
+        assert_eq!(got.code, "object.changed");
+    }
+
+    /// Подписчик, пришедший ПОСЛЕ публикации, прошлых событий не видит: шина —
+    /// это живые обновления, а не журнал. Историю держат уведомления и аудит.
+    #[tokio::test]
+    async fn subscriber_does_not_receive_events_published_before() {
+        let bus = RedisEventBus::new(None).await;
+        bus.publish(event("рано"));
+        let mut rx = bus.subscribe();
+        bus.publish(event("вовремя"));
+        assert_eq!(rx.recv().await.unwrap().code, "вовремя");
+    }
+
+    /// Материализация уведомлений — отдельный от подписки путь: его регистрирует
+    /// плагин уведомлений, и без регистрации вызов безвреден.
+    #[tokio::test]
+    async fn notifier_is_called_and_optional() {
+        let bus = RedisEventBus::new(None).await;
+        // Без регистрации — тихо, а не паника.
+        bus.notify(&event("никому"), "actor").await;
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = seen.clone();
+        bus.set_notifier(Box::new(move |ev, actor| {
+            let sink = sink.clone();
+            let line = format!("{}:{actor}", ev.code);
+            Box::pin(async move {
+                sink.lock().unwrap().push(line);
+            })
+        }));
+        bus.notify(&event("кому-то"), "i.ivanov").await;
+        assert_eq!(*seen.lock().unwrap(), ["кому-то:i.ivanov".to_string()]);
+    }
+}
