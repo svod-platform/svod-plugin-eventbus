@@ -4,9 +4,9 @@
 //! сборку. Раньше это была часть ядра, то есть компилировалось у всех.
 mod bus;
 
-use airegistry_kernel::AppState;
-use airegistry_kernel::events::{Event, EventBus, Notifier, NotifyFuture};
-use airegistry_kernel::plugin::{Plugin, PluginManifest};
+use svod_kernel::AppState;
+use svod_kernel::events::{Event, EventBus, Notifier, NotifyFuture};
+use svod_kernel::plugin::{Plugin, PluginManifest};
 use tokio::sync::broadcast;
 
 impl EventBus for bus::RedisEventBus {
@@ -42,7 +42,7 @@ impl Plugin for EventBusPlugin {
             deps: &[],
             default_enabled: true,
             requires: &[],
-            provides: &[<dyn EventBus as airegistry_kernel::platform::Port>::NAME],
+            provides: &[<dyn EventBus as svod_kernel::platform::Port>::NAME],
             features: &[],
         }
     }
@@ -53,12 +53,12 @@ impl Plugin for EventBusPlugin {
 
     async fn provide_ports(
         &self,
-        _storage: &airegistry_kernel::storage::Storage,
-        platform: &mut airegistry_kernel::platform::Platform,
+        _storage: &svod_kernel::storage::Storage,
+        platform: &mut svod_kernel::platform::Platform,
     ) -> anyhow::Result<()> {
         // Адрес Redis читает сам плагин: при нескольких подах события ходят
         // через него, иначе — только внутри процесса.
-        let url = airegistry_kernel::config::str_var("REDIS_URL");
+        let url = svod_kernel::config::str_var("REDIS_URL");
         platform.provide::<dyn EventBus>(std::sync::Arc::new(
             bus::RedisEventBus::new(url.as_deref()).await,
         ));

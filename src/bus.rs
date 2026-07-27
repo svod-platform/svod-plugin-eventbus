@@ -5,7 +5,7 @@
 use futures_util::StreamExt;
 use tokio::sync::broadcast;
 
-use airegistry_kernel::events::{Event, Notifier};
+use svod_kernel::events::{Event, Notifier};
 
 /// Канал Redis, через который поды обмениваются событиями.
 const CHANNEL: &str = "airegistry:events";
