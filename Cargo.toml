@@ -8,7 +8,7 @@ edition = "2024"
 # порта `EventBus`. Отдельный плагин, потому что redis-клиент нужен только при
 # нескольких подах; проект в один под его не собирает.
 [dependencies]
-svod-kernel = { git = "https://github.com/hse-smartmlops/svod-kernel", branch = "main", version = "0.1" }
+svod-kernel = { version = ">=0.1, <0.2", registry = "hse-t1-fkn" }
 async-trait = "0.1"
 anyhow = "1"
 axum = "0.8"
