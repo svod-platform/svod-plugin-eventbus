@@ -38,7 +38,7 @@ impl Plugin for EventBusPlugin {
             id: "eventbus",
             name: "Шина событий",
             version: env!("CARGO_PKG_VERSION"),
-            kernel: ">=0.1, <0.2",
+            kernel: ">=0.2, <0.3",
             deps: &[],
             default_enabled: true,
             requires: &[],
