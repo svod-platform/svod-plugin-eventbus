@@ -38,7 +38,7 @@ impl Plugin for EventBusPlugin {
             id: "eventbus",
             name: "Шина событий",
             version: env!("CARGO_PKG_VERSION"),
-            kernel: ">=0.2, <0.3",
+            kernel: "0.3",
             deps: &[],
             default_enabled: true,
             requires: &[],
@@ -53,7 +53,6 @@ impl Plugin for EventBusPlugin {
 
     async fn provide_ports(
         &self,
-        _storage: &svod_kernel::storage::Storage,
         platform: &mut svod_kernel::platform::Platform,
     ) -> anyhow::Result<()> {
         // Адрес Redis читает сам плагин: при нескольких подах события ходят
