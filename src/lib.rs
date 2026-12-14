@@ -53,6 +53,15 @@ impl EventBusPlugin {
 
 #[async_trait::async_trait]
 impl Plugin for EventBusPlugin {
+    fn permissions(&self) -> &'static [svod_kernel::plugin::Permission] {
+        use svod_kernel::plugin::Permission;
+        const ACTIONS: &[Permission] = &[
+            Permission::new("events.subscribe", "Получать события источника"),
+            Permission::new("events.publish", "Публиковать события источника"),
+        ];
+        ACTIONS
+    }
+
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
             id: "eventbus",
