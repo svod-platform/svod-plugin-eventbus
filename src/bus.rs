@@ -7,10 +7,8 @@ use tokio::sync::broadcast;
 
 use svod_kernel::events::{Event, Notifier};
 
-/// Канал Redis, через который поды обмениваются событиями.
-pub(crate) const DEFAULT_CHANNEL: &str = "airegistry:events";
-
 pub struct RedisEventBus {
+    pub(crate) router: std::sync::Arc<crate::router::Router>,
     channel: &'static str,
     local: broadcast::Sender<Event>,
     /// Публикующее соединение Redis (multi-instance режим).
@@ -23,11 +21,6 @@ pub struct RedisEventBus {
 impl RedisEventBus {
     /// Поднять шину. При `redis_url` — подключает Redis pub/sub и запускает
     /// фоновый перенос Redis → локальный broadcast.
-    #[cfg(test)]
-    pub async fn new(redis_url: Option<&str>) -> Self {
-        Self::with_channel(redis_url, DEFAULT_CHANNEL).await
-    }
-
     pub async fn with_channel(redis_url: Option<&str>, channel: &'static str) -> Self {
         let (tx, _rx) = broadcast::channel(256);
         let redis = match redis_url {
@@ -47,6 +40,7 @@ impl RedisEventBus {
             }
         };
         RedisEventBus {
+            router: Default::default(),
             local: tx,
             channel,
             redis,
@@ -147,7 +141,7 @@ mod tests {
     /// для установок вроде Репозитория (Docker Compose на одной машине).
     #[tokio::test]
     async fn published_event_reaches_subscriber_in_process() -> anyhow::Result<()> {
-        let bus = RedisEventBus::new(None).await;
+        let bus = RedisEventBus::with_channel(None, "test:events").await;
         let mut rx = bus.subscribe();
         bus.publish(event("object.changed"));
         assert_eq!(rx.recv().await?.code, "object.changed");
@@ -158,7 +152,7 @@ mod tests {
     /// это живые обновления, а не журнал. Историю держат уведомления и аудит.
     #[tokio::test]
     async fn subscriber_does_not_receive_events_published_before() -> anyhow::Result<()> {
-        let bus = RedisEventBus::new(None).await;
+        let bus = RedisEventBus::with_channel(None, "test:events").await;
         bus.publish(event("рано"));
         let mut rx = bus.subscribe();
         bus.publish(event("вовремя"));
@@ -170,7 +164,7 @@ mod tests {
     /// плагин уведомлений, и без регистрации вызов безвреден.
     #[tokio::test]
     async fn notifier_is_called_and_optional() {
-        let bus = RedisEventBus::new(None).await;
+        let bus = RedisEventBus::with_channel(None, "test:events").await;
         // Без регистрации — тихо, а не паника.
         bus.notify(&event("никому"), "actor").await;
 
