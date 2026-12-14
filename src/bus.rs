@@ -8,9 +8,10 @@ use tokio::sync::broadcast;
 use svod_kernel::events::{Event, Notifier};
 
 /// Канал Redis, через который поды обмениваются событиями.
-const CHANNEL: &str = "airegistry:events";
+pub(crate) const DEFAULT_CHANNEL: &str = "airegistry:events";
 
 pub struct RedisEventBus {
+    channel: &'static str,
     local: broadcast::Sender<Event>,
     /// Публикующее соединение Redis (multi-instance режим).
     redis: Option<redis::aio::MultiplexedConnection>,
@@ -22,10 +23,15 @@ pub struct RedisEventBus {
 impl RedisEventBus {
     /// Поднять шину. При `redis_url` — подключает Redis pub/sub и запускает
     /// фоновый перенос Redis → локальный broadcast.
+    #[cfg(test)]
     pub async fn new(redis_url: Option<&str>) -> Self {
+        Self::with_channel(redis_url, DEFAULT_CHANNEL).await
+    }
+
+    pub async fn with_channel(redis_url: Option<&str>, channel: &'static str) -> Self {
         let (tx, _rx) = broadcast::channel(256);
         let redis = match redis_url {
-            Some(url) => match connect_redis(url, tx.clone()).await {
+            Some(url) => match connect_redis(url, tx.clone(), channel).await {
                 Ok(c) => {
                     tracing::info!("event bus: Redis pub/sub (multi-instance)");
                     Some(c)
@@ -42,6 +48,7 @@ impl RedisEventBus {
         };
         RedisEventBus {
             local: tx,
+            channel,
             redis,
             notifier: std::sync::OnceLock::new(),
         }
@@ -53,10 +60,11 @@ impl RedisEventBus {
             Some(conn) => {
                 // multi-instance: в Redis (фоновая задача), оттуда вернётся в каждый под
                 let mut c = conn.clone();
+                let channel = self.channel;
                 tokio::spawn(async move {
                     if let Ok(payload) = serde_json::to_string(&e) {
                         let _: redis::RedisResult<()> = redis::cmd("PUBLISH")
-                            .arg(CHANNEL)
+                            .arg(channel)
                             .arg(payload)
                             .query_async(&mut c)
                             .await;
@@ -89,6 +97,7 @@ impl RedisEventBus {
 async fn connect_redis(
     url: &str,
     local: broadcast::Sender<Event>,
+    channel: &'static str,
 ) -> redis::RedisResult<redis::aio::MultiplexedConnection> {
     let client = redis::Client::open(url)?;
     let pub_conn = client.get_multiplexed_async_connection().await?;
@@ -96,7 +105,7 @@ async fn connect_redis(
     let sub_client = client.clone();
     tokio::spawn(async move {
         loop {
-            match bridge(&sub_client, &local).await {
+            match bridge(&sub_client, &local, channel).await {
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!("Redis subscriber dropped ({e}), reconnecting in 2s");
@@ -111,9 +120,10 @@ async fn connect_redis(
 async fn bridge(
     client: &redis::Client,
     local: &broadcast::Sender<Event>,
+    channel: &'static str,
 ) -> redis::RedisResult<()> {
     let mut pubsub = client.get_async_pubsub().await?;
-    pubsub.subscribe(CHANNEL).await?;
+    pubsub.subscribe(channel).await?;
     let mut stream = pubsub.on_message();
     while let Some(msg) = stream.next().await {
         if let Ok(payload) = msg.get_payload::<String>()
@@ -136,23 +146,24 @@ mod tests {
     /// Без Redis шина работает в процессе: это режим одного пода, и он основной
     /// для установок вроде Репозитория (Docker Compose на одной машине).
     #[tokio::test]
-    async fn published_event_reaches_subscriber_in_process() {
+    async fn published_event_reaches_subscriber_in_process() -> anyhow::Result<()> {
         let bus = RedisEventBus::new(None).await;
         let mut rx = bus.subscribe();
         bus.publish(event("object.changed"));
-        let got = rx.recv().await.expect("подписчик получил событие");
-        assert_eq!(got.code, "object.changed");
+        assert_eq!(rx.recv().await?.code, "object.changed");
+        Ok(())
     }
 
     /// Подписчик, пришедший ПОСЛЕ публикации, прошлых событий не видит: шина —
     /// это живые обновления, а не журнал. Историю держат уведомления и аудит.
     #[tokio::test]
-    async fn subscriber_does_not_receive_events_published_before() {
+    async fn subscriber_does_not_receive_events_published_before() -> anyhow::Result<()> {
         let bus = RedisEventBus::new(None).await;
         bus.publish(event("рано"));
         let mut rx = bus.subscribe();
         bus.publish(event("вовремя"));
-        assert_eq!(rx.recv().await.unwrap().code, "вовремя");
+        assert_eq!(rx.recv().await?.code, "вовремя");
+        Ok(())
     }
 
     /// Материализация уведомлений — отдельный от подписки путь: его регистрирует
@@ -163,16 +174,16 @@ mod tests {
         // Без регистрации — тихо, а не паника.
         bus.notify(&event("никому"), "actor").await;
 
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
         let sink = seen.clone();
         bus.set_notifier(Box::new(move |ev, actor| {
             let sink = sink.clone();
             let line = format!("{}:{actor}", ev.code);
             Box::pin(async move {
-                sink.lock().unwrap().push(line);
+                sink.lock().await.push(line);
             })
         }));
         bus.notify(&event("кому-то"), "i.ivanov").await;
-        assert_eq!(*seen.lock().unwrap(), ["кому-то:i.ivanov".to_string()]);
+        assert_eq!(*seen.lock().await, ["кому-то:i.ivanov".to_string()]);
     }
 }

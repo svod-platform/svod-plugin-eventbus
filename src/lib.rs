@@ -29,7 +29,18 @@ impl EventBus for bus::RedisEventBus {
 
 /// Плагин шины событий. Своих маршрутов нет: предоставляет порт (поток SSE
 /// отдаёт платформенный API, материализацию уведомлений — их плагин).
-pub struct EventBusPlugin;
+pub struct EventBusPlugin {
+    channel: &'static str,
+}
+
+#[allow(non_upper_case_globals)]
+pub const EventBusPlugin: EventBusPlugin = EventBusPlugin::with_channel(bus::DEFAULT_CHANNEL);
+
+impl EventBusPlugin {
+    pub const fn with_channel(channel: &'static str) -> Self {
+        Self { channel }
+    }
+}
 
 #[async_trait::async_trait]
 impl Plugin for EventBusPlugin {
@@ -58,9 +69,8 @@ impl Plugin for EventBusPlugin {
         // Адрес Redis читает сам плагин: при нескольких подах события ходят
         // через него, иначе — только внутри процесса.
         let url = svod_kernel::config::str_var("REDIS_URL");
-        platform.provide::<dyn EventBus>(std::sync::Arc::new(
-            bus::RedisEventBus::new(url.as_deref()).await,
-        ));
+        let bus = bus::RedisEventBus::with_channel(url.as_deref(), self.channel).await;
+        platform.provide::<dyn EventBus>(std::sync::Arc::new(bus));
         Ok(())
     }
 }
