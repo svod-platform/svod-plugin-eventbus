@@ -8,7 +8,7 @@ edition = "2024"
 # порта `EventBus`. Отдельный плагин, потому что redis-клиент нужен только при
 # нескольких подах; проект в один под его не собирает.
 [dependencies]
-svod-kernel = { version = "0.4", registry = "hse-t1-fkn" }
+svod-kernel = { version = "0.4", path = "../svod-kernel" }
 async-trait = "0.1"
 anyhow = "1"
 axum = "0.8"
@@ -20,3 +20,11 @@ redis = { version = "1.2", default-features = false, features = [
 	"tokio-comp",
 ] }
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+diesel = { version = "2.4.1", default-features = false, features = ["postgres_backend", "uuid", "serde_json"] }
+diesel-async = { version = "0.10", features = ["postgres", "deadpool"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+jsonschema = { version = "0.66", default-features = false }
+
+[dev-dependencies]
+svod-plugin-jobs-pg = { version = "0.3", path = "../svod-plugin-jobs-pg" }
