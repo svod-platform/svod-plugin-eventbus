@@ -137,8 +137,7 @@ mod tests {
         Event::admin("test", code.into(), "actor".into(), "2026-07-26".into())
     }
 
-    /// Без Redis шина работает в процессе: это режим одного пода, и он основной
-    /// для установок вроде Репозитория (Docker Compose на одной машине).
+    /// Без Redis события доступны только внутри процесса.
     #[tokio::test]
     async fn published_event_reaches_subscriber_in_process() -> anyhow::Result<()> {
         let bus = RedisEventBus::with_channel(None, "test:events").await;
