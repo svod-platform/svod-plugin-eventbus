@@ -1,17 +1,12 @@
 # svod-plugin-eventbus
 
-Зарегистрируйте `JobsPgPlugin`, затем `EventBusPlugin::with_channel("product:events")`. Выберите отдельный канал для каждого продукта. Шина требует PostgreSQL и всегда создаёт Outbox. Для публикации статического модуля объявите `SystemTopic` с именем источника `svod.*`, вызовите `declare` с JSON Schema в `Plugin::wire`, затем `emit` с ключом повтора и данными. Для подписки зарегистрируйте `EventModule` через `bus.router().register(...)`.
+Register `JobsPgPlugin`, then `EventBusPlugin::with_channel("product:events")`. Choose a separate channel for each application. The bus requires PostgreSQL and always creates an Outbox. To publish from a static module, declare a `SystemTopic` with a source name of `svod.*`, call `declare` with a JSON Schema in `Plugin::wire`, then call `emit` with an idempotency key and data. To subscribe, register an `EventModule` via `bus.router().register(...)`.
 
-`EventModule::targets` определяет получателей при приёме события. Проверяйте доступ повторно в `deliver`. Успешный возврат подтверждает только текущего получателя. В одной транзакции шина записывает публикацию, её получателей и задания Jobs PG. При сбое после обработки до подтверждения возможна повторная доставка с тем же UUID. Доставка не упорядочена. Сбой одного подписчика не повторяет уже подтверждённые вызовы других. Повторы с тем же ключом и данными не пересчитывают получателей.
+`EventModule::targets` determines recipients when an event is received. Recheck access in `deliver`. A successful return acknowledges only the current recipient. In one transaction, the bus records the publication, its recipients, and Jobs PG tasks. If processing succeeds but acknowledgment fails, redelivery with the same UUID is possible. Delivery is unordered. A failure for one subscriber does not repeat calls already acknowledged for others. Repeated requests with the same key and data do not recalculate recipients.
 
-Тела событий и маршруты остаются в PostgreSQL. В Redis и SSE попадают только отдельные публичные сигналы через `publish` и `subscribe`.
+Event bodies and routes remain in PostgreSQL. Only separate public signals go to Redis and SSE via `publish` and `subscribe`.
 
-Реализация за портом платформы. Совместимость с ядром объявлена в паспорте
-(`PluginManifest`) и проверяется на старте, а не в проде.
+Implementation behind the platform port. Kernel compatibility is declared in the manifest
+(`PluginManifest`) and checked at startup, not in production.
 
-Часть платформы **«Свод»**, на которой собираются продукты НИУ ВШЭ: реестр
-ИИ-сервисов (`airegistry`) и Репозиторий исследовательских данных (`hserepo`).
-
-Крейт версионируется независимо; продукт подключает его сабмодулем и сводит все
-ссылки на ядро к одной копии через `[patch]` — иначе типы из разных копий ядра
-не совпадут.
+Place this crate next to `svod-kernel` in `svod/`. All modules must use the same copy of the kernel.

@@ -8,7 +8,9 @@ use serde_json::Value;
 use svod_kernel::{
     AppState,
     error::{ApiResult, AppError},
-    events::{EventDefinition, EventModule, EventRouter, EventTarget, Publication},
+    events::{
+        Event, EventDefinition, EventModule, EventOrigin, EventRouter, EventTarget, Publication,
+    },
 };
 use uuid::Uuid;
 
@@ -44,7 +46,7 @@ impl Router {
             jsonschema::options()
                 .should_validate_formats(true)
                 .build(&schema)
-                .map_err(|_| AppError::Internal("Недействительная схема события".into()))?,
+                .map_err(|_| AppError::Internal("Invalid event schema".into()))?,
         );
         let mut cache = self
             .validators
@@ -75,7 +77,7 @@ impl Router {
             })
         {
             return Err(AppError::BadRequest(
-                "Недопустимый контракт, ключ или глубина события".into(),
+                "Invalid event contract, key, or depth".into(),
             ));
         }
         if event.instance.is_none() != event.source.starts_with("svod.") {
@@ -90,12 +92,12 @@ impl Router {
         );
         let definition = matches.next().ok_or(AppError::Forbidden)?;
         if matches.next().is_some() {
-            return Err(AppError::Conflict("Неоднозначный источник события".into()));
+            return Err(AppError::Conflict("Ambiguous event source".into()));
         }
         drop(sources);
         if !self.validator(definition.schema)?.is_valid(&event.payload) {
             return Err(AppError::BadRequest(
-                "Данные не соответствуют схеме события".into(),
+                "Data does not match the event schema".into(),
             ));
         }
         Ok(())
@@ -116,6 +118,22 @@ impl EventRouter for Router {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .push(module);
+    }
+
+    fn has_origin(&self, state: &AppState, origin: &EventOrigin) -> bool {
+        if origin.instance.is_none() {
+            return self
+                .sources
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|d| d.matches_origin(origin));
+        }
+        self.modules
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|module| module.has_origin(state, origin))
     }
 
     fn definitions(&self, state: &AppState) -> Vec<EventDefinition> {
@@ -139,7 +157,32 @@ impl EventRouter for Router {
                 routes.push((module.name(), target));
             }
         }
-        outbox::persist(state, &event, routes).await
+        let (id, fresh) = outbox::persist(state, &event, routes).await?;
+        if fresh {
+            let kind = if event.instance.is_some() {
+                "plugin-host.published"
+            } else {
+                "svod.published"
+            };
+            let mut signal = Event::broadcast(
+                kind,
+                Uuid::nil(),
+                String::new(),
+                String::new(),
+                String::new(),
+                svod_kernel::datetime::now_str(),
+            );
+            signal.origin = Some(EventOrigin {
+                source: event.source,
+                instance: event.instance,
+                topic: event.topic,
+                version: event.version,
+                recipient_uid: None,
+                recipient_group: None,
+            });
+            svod_kernel::events::publish(state, signal);
+        }
+        Ok((id, fresh))
     }
 }
 

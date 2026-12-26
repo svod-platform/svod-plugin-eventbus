@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow};
 use diesel::prelude::*;
-use diesel::sql_types::{BigInt, Binary, Nullable, Text, Uuid as SqlUuid};
+use diesel::sql_types::{BigInt, Binary, Bool, Nullable, Text, Uuid as SqlUuid};
 use diesel_async::RunQueryDsl;
 use svod_kernel::AppState;
 use svod_kernel::error::{ApiResult, AppError};
@@ -12,9 +12,10 @@ use uuid::Uuid;
 
 pub(crate) const JOB: &str = "eventbus.deliver";
 
-pub(crate) const MIGRATIONS: &[Migration] = &[Migration::new(
-    "2026-12-14-000000_event_outbox",
-    "CREATE TABLE event_outbox_publications (
+pub(crate) const MIGRATIONS: &[Migration] = &[
+    Migration::new(
+        "2026-12-14-000000_event_outbox",
+        "CREATE TABLE event_outbox_publications (
         id uuid PRIMARY KEY,
         source text NOT NULL,
         publisher_instance uuid,
@@ -35,7 +36,12 @@ pub(crate) const MIGRATIONS: &[Migration] = &[Migration::new(
         acknowledged_at timestamptz
     );
     CREATE INDEX event_outbox_routes_publication ON event_outbox_routes (publication_id);",
-)];
+    ),
+    Migration::new(
+        "2026-12-26-000000_event_route_inbox",
+        "ALTER TABLE event_outbox_routes ADD COLUMN lease_token uuid, ADD COLUMN lease_until timestamptz;",
+    ),
+];
 
 #[derive(QueryableByName)]
 struct StoredPublication {
@@ -164,45 +170,89 @@ pub(crate) async fn persist(
 pub(crate) async fn run(state: &AppState, bytes: Vec<u8>) -> Result<()> {
     let route = Uuid::from_slice(&bytes).map_err(|_| anyhow!("Invalid event delivery job"))?;
     let pool = pool(state)?;
-    let stored: Option<StoredRoute> = {
+    let token = Uuid::new_v4();
+    let stored = {
+        #[derive(QueryableByName)]
+        struct Pending {
+            #[diesel(sql_type = Bool)]
+            pending: bool,
+        }
+
         let mut conn = pool
             .get()
             .await
             .map_err(|_| anyhow!("Failed to connect to the event outbox"))?;
-        diesel::sql_query(
-            "SELECT p.id, p.publication, r.module, r.target
-             FROM event_outbox_routes r JOIN event_outbox_publications p ON p.id = r.publication_id
-             WHERE r.id = $1 AND r.acknowledged_at IS NULL",
+        let stored = diesel::sql_query(
+            "UPDATE event_outbox_routes r
+             SET lease_token = $2, lease_until = now() + interval '2 minutes'
+             FROM event_outbox_publications p
+             WHERE r.id = $1 AND p.id = r.publication_id AND r.acknowledged_at IS NULL
+               AND (r.lease_until IS NULL OR r.lease_until <= now())
+             RETURNING p.id, p.publication, r.module, r.target",
         )
         .bind::<SqlUuid, _>(route)
-        .get_result(&mut *conn)
+        .bind::<SqlUuid, _>(token)
+        .get_result::<StoredRoute>(&mut *conn)
         .await
         .optional()
-        .map_err(|_| anyhow!("Failed to load event route {route}"))?
-    };
-    let Some(stored) = stored else {
-        return Ok(());
+        .map_err(|_| anyhow!("Failed to claim event route {route}"))?;
+        let Some(stored) = stored else {
+            let row = diesel::sql_query(
+                "SELECT EXISTS(SELECT 1 FROM event_outbox_routes
+                 WHERE id = $1 AND acknowledged_at IS NULL) AS pending",
+            )
+            .bind::<SqlUuid, _>(route)
+            .get_result::<Pending>(&mut *conn)
+            .await
+            .map_err(|_| anyhow!("Failed to check event route {route}"))?;
+            anyhow::ensure!(!row.pending, "Event route {route} is leased");
+            return Ok(());
+        };
+        stored
     };
     let event = serde_json::from_slice(&stored.publication)
         .map_err(|_| anyhow!("Invalid publication for event route {route}"))?;
     let target = serde_json::from_slice(&stored.target)
         .map_err(|_| anyhow!("Invalid destination for event route {route}"))?;
-    crate::route(state, &stored.module, stored.id, &event, &target)
-        .await
-        .map_err(|_| anyhow!("Delivery failed for event route {route}"))?;
+    // Keep the publication ID stable across attempts; recipients use it to deduplicate side effects.
+    let delivery = crate::route(state, &stored.module, stored.id, &event, &target);
+    tokio::pin!(delivery);
+    let result = loop {
+        tokio::select! {
+            result = &mut delivery => break result,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {
+                let mut conn = pool.get().await
+                    .map_err(|_| anyhow!("Failed to connect to the event outbox"))?;
+                let renewed = diesel::sql_query(
+                    "UPDATE event_outbox_routes SET lease_until = now() + interval '2 minutes'
+                     WHERE id = $1 AND lease_token = $2 AND lease_until > now()",
+                )
+                .bind::<SqlUuid, _>(route)
+                .bind::<SqlUuid, _>(token)
+                .execute(&mut *conn)
+                .await
+                .map_err(|_| anyhow!("Failed to renew event route {route}"))?;
+                anyhow::ensure!(renewed == 1, "Event route {route} lease was lost");
+            }
+        }
+    };
     let mut conn = pool
         .get()
         .await
         .map_err(|_| anyhow!("Failed to connect to the event outbox"))?;
-    diesel::sql_query(
-        "UPDATE event_outbox_routes SET acknowledged_at = now()
-         WHERE id = $1 AND acknowledged_at IS NULL",
+    let updated = diesel::sql_query(
+        "UPDATE event_outbox_routes
+         SET acknowledged_at = CASE WHEN $3 THEN now() END, lease_token = NULL, lease_until = NULL
+         WHERE id = $1 AND lease_token = $2 AND lease_until > now()",
     )
     .bind::<SqlUuid, _>(route)
+    .bind::<SqlUuid, _>(token)
+    .bind::<Bool, _>(result.is_ok())
     .execute(&mut *conn)
     .await
-    .map_err(|_| anyhow!("Failed to acknowledge event route {route}"))?;
-    Ok(())
+    .map_err(|_| anyhow!("Failed to update event route {route}"))?;
+    anyhow::ensure!(updated == 1, "Event route {route} lease was lost");
+    result.map_err(|_| anyhow!("Delivery failed for event route {route}"))
 }
 
 #[cfg(test)]
@@ -252,7 +302,7 @@ mod tests {
     }
 
     async fn database() -> Result<(AppState, PgPool, Arc<RecordingModule>)> {
-        let url = std::env::var("ASOC_TEST_DATABASE_URL")?;
+        let url = std::env::var("SVOD_TEST_DATABASE_URL")?;
         let pool = PgPool::builder(AsyncDieselConnectionManager::new(url))
             .max_size(1)
             .build()?;
@@ -306,7 +356,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires PostgreSQL (ASOC_TEST_DATABASE_URL)"]
+    #[ignore = "requires PostgreSQL (SVOD_TEST_DATABASE_URL)"]
     async fn dedup_reuses_publication_without_replacing_routes() -> Result<()> {
         let (state, pool, module) = database().await?;
         let mut event = publication();
@@ -336,6 +386,23 @@ mod tests {
         }
         let a = by_handler.remove("a").context("missing route a")?;
         let b = by_handler.remove("b").context("missing route b")?;
+        let route_a = Uuid::from_slice(&a)?;
+        diesel::sql_query(
+            "UPDATE event_outbox_routes SET lease_token = $2, lease_until = now() + interval '1 minute'
+             WHERE id = $1",
+        )
+        .bind::<SqlUuid, _>(route_a)
+        .bind::<SqlUuid, _>(Uuid::new_v4())
+        .execute(&mut *pool.get().await?)
+        .await?;
+        ensure!(
+            run(&state, a.clone()).await.is_err(),
+            "a live lease cannot be stolen"
+        );
+        diesel::sql_query("UPDATE event_outbox_routes SET lease_until = now() WHERE id = $1")
+            .bind::<SqlUuid, _>(route_a)
+            .execute(&mut *pool.get().await?)
+            .await?;
 
         run(&state, a.clone()).await?;
         let error = run(&state, b.clone())
@@ -359,7 +426,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires PostgreSQL (ASOC_TEST_DATABASE_URL)"]
+    #[ignore = "requires PostgreSQL (SVOD_TEST_DATABASE_URL)"]
     async fn enqueue_failure_rolls_back_and_zero_target_keys_are_durable() -> Result<()> {
         let (state, pool, _) = database().await?;
         let mut event = publication();
