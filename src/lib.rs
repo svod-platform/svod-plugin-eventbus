@@ -1,7 +1,7 @@
-//! Плагин «Шина событий»: broadcast в процессе + Redis между подами.
+//! “Event bus” plugin: in-process broadcast + Redis between pods.
 //!
-//! Проект в один под Redis не поднимает — и тогда redis-клиент не попадает в
-//! сборку. Раньше это была часть ядра, то есть компилировалось у всех.
+//! Single-pod deployments do not start Redis, so the Redis client is not included in the build.
+//! Previously, this was part of the core and compiled for everyone.
 mod bus;
 mod outbox;
 mod router;
@@ -39,8 +39,7 @@ impl EventBus for bus::RedisEventBus {
     }
 }
 
-/// Плагин шины событий. Своих маршрутов нет: предоставляет порт (поток SSE
-/// отдаёт платформенный API, материализацию уведомлений — их плагин).
+/// HTTP streaming is handled by svod-plugin-sse. The bus does not register routes.
 pub struct EventBusPlugin {
     channel: &'static str,
 }
@@ -56,8 +55,8 @@ impl Plugin for EventBusPlugin {
     fn permissions(&self) -> &'static [svod_kernel::plugin::Permission] {
         use svod_kernel::plugin::Permission;
         const ACTIONS: &[Permission] = &[
-            Permission::new("events.subscribe", "Получать события источника"),
-            Permission::new("events.publish", "Публиковать события источника"),
+            Permission::new("events.subscribe", "Receive source events"),
+            Permission::new("events.publish", "Publish source events"),
         ];
         ACTIONS
     }
@@ -65,7 +64,7 @@ impl Plugin for EventBusPlugin {
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
             id: "eventbus",
-            name: "Шина событий",
+            name: "Event bus",
             version: env!("CARGO_PKG_VERSION"),
             kernel: "0.4",
             deps: &[],
@@ -105,14 +104,12 @@ impl Plugin for EventBusPlugin {
         &self,
         platform: &mut svod_kernel::platform::Platform,
     ) -> anyhow::Result<()> {
-        // Адрес Redis читает сам плагин: при нескольких подах события ходят
-        // через него, иначе — только внутри процесса.
-        let url = svod_kernel::config::str_var("REDIS_URL");
+        let distributed = svod_plugin_cache_redis::redis_configured();
         anyhow::ensure!(
             platform.require::<Storage>().pool().is_some(),
             "EventBus outbox requires PostgreSQL"
         );
-        let bus = bus::RedisEventBus::with_channel(url.as_deref(), self.channel).await;
+        let bus = bus::RedisEventBus::with_channel(distributed, self.channel).await;
         platform.provide(bus.router.clone());
         platform.provide::<dyn EventBus>(Arc::new(bus));
         Ok(())
